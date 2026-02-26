@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from tqdm import tqdm
+
+from dcgan.data import build_dataloader
+from dcgan.models import Discriminator, Generator, weights_init
+from dcgan.utils import ensure_dir, save_json, save_sample_grid, seed_everything
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train DCGAN on WikiArt")
+    parser.add_argument("--data_root", type=str, required=True, help="Path to wikiart root")
+    parser.add_argument(
+        "--style",
+        type=str,
+        default="all",
+        help="Style folder name under data_root, or 'all'",
+    )
+    parser.add_argument("--out_dir", type=str, default="runs/dcgan")
+    parser.add_argument("--image_size", type=int, default=64)
+    parser.add_argument("--batch_size", type=int, default=128)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--beta1", type=float, default=0.5)
+    parser.add_argument("--nz", type=int, default=100)
+    parser.add_argument("--ngf", type=int, default=64)
+    parser.add_argument("--ndf", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--sample_every", type=int, default=1, help="Save sample every N epochs")
+    parser.add_argument("--save_every", type=int, default=1, help="Save checkpoint every N epochs")
+    parser.add_argument("--resume", type=str, default="", help="Path to checkpoint to resume from")
+    return parser.parse_args()
+
+
+def resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "cuda" and torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def main():
+    args = parse_args()
+    seed_everything(args.seed)
+
+    out_dir = ensure_dir(args.out_dir)
+    ckpt_dir = ensure_dir(out_dir / "checkpoints")
+    sample_dir = ensure_dir(out_dir / "samples")
+
+    device = resolve_device(args.device)
+    loader = build_dataloader(
+        data_root=args.data_root,
+        style=args.style,
+        image_size=args.image_size,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        shuffle=True,
+        drop_last=True,
+    )
+
+    net_g = Generator(nz=args.nz, ngf=args.ngf).to(device)
+    net_d = Discriminator(ndf=args.ndf).to(device)
+    net_g.apply(weights_init)
+    net_d.apply(weights_init)
+
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer_d = optim.Adam(net_d.parameters(), lr=args.lr, betas=(args.beta1, 0.999))
+    optimizer_g = optim.Adam(net_g.parameters(), lr=args.lr, betas=(args.beta1, 0.999))
+
+    start_epoch = 1
+    global_step = 0
+
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device)
+        net_g.load_state_dict(ckpt["net_g"])
+        net_d.load_state_dict(ckpt["net_d"])
+        optimizer_g.load_state_dict(ckpt["opt_g"])
+        optimizer_d.load_state_dict(ckpt["opt_d"])
+        start_epoch = ckpt["epoch"] + 1
+        global_step = ckpt.get("global_step", 0)
+
+    config = vars(args).copy()
+    config["device_resolved"] = str(device)
+    config["num_images"] = len(loader.dataset)
+    save_json(config, out_dir / "train_config.json")
+
+    fixed_noise = torch.randn(64, args.nz, 1, 1, device=device)
+    losses_path = out_dir / "losses.csv"
+    write_header = not losses_path.exists() or start_epoch == 1
+
+    with open(losses_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "global_step",
+                "epoch",
+                "batch_idx",
+                "loss_d",
+                "loss_g",
+                "d_real_mean",
+                "d_fake_mean",
+            ],
+        )
+        if write_header:
+            writer.writeheader()
+
+        for epoch in range(start_epoch, args.epochs + 1):
+            progress = tqdm(
+                enumerate(loader),
+                total=len(loader),
+                desc=f"Epoch {epoch}/{args.epochs}",
+            )
+            for batch_idx, real in progress:
+                real = real.to(device, non_blocking=True)
+                bsz = real.size(0)
+
+                real_labels = torch.ones(bsz, device=device)
+                fake_labels = torch.zeros(bsz, device=device)
+
+                net_d.zero_grad(set_to_none=True)
+                logits_real = net_d(real)
+                loss_d_real = criterion(logits_real, real_labels)
+
+                noise = torch.randn(bsz, args.nz, 1, 1, device=device)
+                fake = net_g(noise)
+                logits_fake = net_d(fake.detach())
+                loss_d_fake = criterion(logits_fake, fake_labels)
+                loss_d = loss_d_real + loss_d_fake
+                loss_d.backward()
+                optimizer_d.step()
+
+                net_g.zero_grad(set_to_none=True)
+                logits_fake_for_g = net_d(fake)
+                loss_g = criterion(logits_fake_for_g, real_labels)
+                loss_g.backward()
+                optimizer_g.step()
+
+                writer.writerow(
+                    {
+                        "global_step": global_step,
+                        "epoch": epoch,
+                        "batch_idx": batch_idx,
+                        "loss_d": float(loss_d.item()),
+                        "loss_g": float(loss_g.item()),
+                        "d_real_mean": float(torch.sigmoid(logits_real).mean().item()),
+                        "d_fake_mean": float(torch.sigmoid(logits_fake).mean().item()),
+                    }
+                )
+                f.flush()
+
+                progress.set_postfix(
+                    loss_d=f"{loss_d.item():.4f}",
+                    loss_g=f"{loss_g.item():.4f}",
+                )
+                global_step += 1
+
+            if epoch % args.sample_every == 0:
+                with torch.no_grad():
+                    fake_fixed = net_g(fixed_noise).detach().cpu()
+                save_sample_grid(fake_fixed, sample_dir / f"epoch_{epoch:03d}.png", nrow=8)
+
+            if epoch % args.save_every == 0:
+                ckpt = {
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "net_g": net_g.state_dict(),
+                    "net_d": net_d.state_dict(),
+                    "opt_g": optimizer_g.state_dict(),
+                    "opt_d": optimizer_d.state_dict(),
+                    "args": vars(args),
+                }
+                torch.save(ckpt, ckpt_dir / f"epoch_{epoch:03d}.pt")
+
+
+if __name__ == "__main__":
+    main()
+
