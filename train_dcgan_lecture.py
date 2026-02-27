@@ -8,6 +8,11 @@ import torch.nn as nn
 import torch.optim as optim
 from tqdm import tqdm
 
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:
+    SummaryWriter = None
+
 from dcgan.data import build_dataloader
 from dcgan.models import Discriminator, Generator, weights_init
 from dcgan.utils import ensure_dir, save_json, save_sample_grid, seed_everything
@@ -36,6 +41,17 @@ def parse_args():
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--sample_every", type=int, default=1, help="Save sample every N epochs")
     parser.add_argument("--save_every", type=int, default=1, help="Save checkpoint every N epochs")
+    parser.add_argument(
+        "--tensorboard",
+        action="store_true",
+        help="Log training metrics to TensorBoard under out_dir/tensorboard",
+    )
+    parser.add_argument(
+        "--tb_log_every",
+        type=int,
+        default=1,
+        help="Write TensorBoard scalars every N training steps",
+    )
     parser.add_argument("--resume", type=str, default="", help="Path to checkpoint to resume from")
     parser.add_argument("--d_steps", type=int, default=1, help="Discriminator updates per mini-batch")
     parser.add_argument(
@@ -95,6 +111,8 @@ def _validate_args(args) -> None:
         raise ValueError("This DCGAN implementation expects --image_size 64.")
     if args.d_steps < 1:
         raise ValueError("--d_steps must be >= 1.")
+    if args.tb_log_every < 1:
+        raise ValueError("--tb_log_every must be >= 1.")
     bounds = [
         ("real_label_min", args.real_label_min),
         ("real_label_max", args.real_label_max),
@@ -157,6 +175,15 @@ def main():
     config["device_resolved"] = str(device)
     config["num_images"] = len(loader.dataset)
     save_json(config, out_dir / "train_config.json")
+
+    tb_writer = None
+    if args.tensorboard:
+        if SummaryWriter is None:
+            raise ImportError(
+                "TensorBoard logging requires the 'tensorboard' package. "
+                "Install it with: pip install tensorboard"
+            )
+        tb_writer = SummaryWriter(log_dir=str(out_dir / "tensorboard"))
 
     fixed_noise = torch.randn(64, args.nz, 1, 1, device=device)
     losses_path = out_dir / "losses.csv"
@@ -246,6 +273,13 @@ def main():
                 )
                 f.flush()
 
+                if tb_writer is not None and global_step % args.tb_log_every == 0:
+                    tb_writer.add_scalar("loss/discriminator", loss_d_value, global_step)
+                    tb_writer.add_scalar("loss/generator", float(loss_g.item()), global_step)
+                    tb_writer.add_scalar("scores/d_x", d_x, global_step)
+                    tb_writer.add_scalar("scores/d_g_z1", d_g_z1, global_step)
+                    tb_writer.add_scalar("scores/d_g_z2", d_g_z2, global_step)
+
                 progress.set_postfix(
                     loss_d=f"{loss_d_value:.4f}",
                     loss_g=f"{loss_g.item():.4f}",
@@ -258,6 +292,12 @@ def main():
                 with torch.no_grad():
                     fake_fixed = net_g(fixed_noise).detach().cpu()
                 save_sample_grid(fake_fixed, sample_dir / f"epoch_{epoch:03d}.png", nrow=8)
+                if tb_writer is not None:
+                    tb_writer.add_images(
+                        "samples/fixed_noise",
+                        ((fake_fixed + 1.0) / 2.0).clamp(0.0, 1.0),
+                        global_step,
+                    )
 
             if epoch % args.save_every == 0:
                 ckpt = {
@@ -270,6 +310,9 @@ def main():
                     "args": vars(args),
                 }
                 torch.save(ckpt, ckpt_dir / f"epoch_{epoch:03d}.pt")
+
+    if tb_writer is not None:
+        tb_writer.close()
 
 
 if __name__ == "__main__":
